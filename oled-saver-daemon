@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Screen-saver daemon for one output (default eDP-1) on Hyprland.
+
+    oled-saver-daemon [OUTPUT]
+
+The daemon grabs a small thumbnail of OUTPUT every GRAB_S seconds. When the
+picture has not changed for STATIC_S seconds and you are not using OUTPUT, it
+starts SAVER (the oled-saver binary in the same directory), an animated
+overlay on OUTPUT. After 600 s the overlay stops drawing and stays black
+(OLED pixels off). Other monitors are not touched, so you can keep working on
+them.
+
+"Using OUTPUT" means OUTPUT has focus and the session is not idle. The idle
+state comes from a hypridle listener that creates IDLE_FLAG after 60 s
+without input and removes it on input (see the README). The overlay goes
+away when you move the cursor onto OUTPUT or type while OUTPUT has focus.
+
+Black is used instead of DPMS off because misc:mouse_move_enables_dpms turns
+the panel back on at each mouse move on another monitor.
+"""
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+OUTPUT = sys.argv[1] if len(sys.argv) > 1 else "eDP-1"
+STATIC_S = 180      # unchanged picture for this long -> start the saver
+POLL_S = 2          # focus/idle check period
+GRAB_S = 10         # thumbnail period
+GRAB_SCALE = 0.125  # thumbnail scale, relative to the logical size
+PIX_DIFF = 16       # per-channel difference that counts as a changed pixel
+CHANGED_FRAC = 0.003  # changed-pixel fraction that counts as a changed picture
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+IDLE_FLAG = os.path.join(RUNTIME, "oled-saver.idle")
+LOCK_FILE = os.path.join(RUNTIME, "oled-saver.lock")
+SAVER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "oled-saver")
+
+
+# ---------------------------------------------------------------- daemon
+
+def output_state():
+    """Return (present, focused) for OUTPUT."""
+    out = subprocess.run(["hyprctl", "-j", "monitors"], capture_output=True,
+                         text=True, timeout=5).stdout
+    for m in json.loads(out):
+        if m["name"] == OUTPUT and not m.get("disabled", False):
+            return True, m["focused"]
+    return False, False
+
+
+def grab():
+    """Return the thumbnail of OUTPUT as raw RGB bytes, or None."""
+    try:
+        ppm = subprocess.run(["grim", "-o", OUTPUT, "-s", str(GRAB_SCALE),
+                              "-t", "ppm", "-"], capture_output=True,
+                             timeout=5).stdout
+    except subprocess.TimeoutExpired:
+        return None
+    parts = ppm.split(maxsplit=4)  # P6, width, height, maxval, pixels
+    return parts[4] if len(parts) == 5 else None
+
+
+def changed(a, b):
+    if len(a) != len(b):
+        return True
+    n = len(a) // 3
+    count = 0
+    for i in range(0, 3 * n, 3):
+        if (abs(a[i] - b[i]) > PIX_DIFF or abs(a[i + 1] - b[i + 1]) > PIX_DIFF
+                or abs(a[i + 2] - b[i + 2]) > PIX_DIFF):
+            count += 1
+    return count > CHANGED_FRAC * n
+
+
+def start_saver():
+    return subprocess.Popen([SAVER, OUTPUT])
+
+
+def stop_saver(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def daemon():
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("oled-saver: already running")
+    # exit through the finally below, which stops the overlay
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+    saver = None
+    prev = None
+    last_change = last_grab = time.monotonic()
+    try:
+        while True:
+            time.sleep(POLL_S)
+            now = time.monotonic()
+            try:
+                present, focused = output_state()
+            except (subprocess.SubprocessError, ValueError):
+                continue  # compositor busy or restarting
+            active = focused and not os.path.exists(IDLE_FLAG)
+
+            if not present:
+                stop_saver(saver)
+                saver, prev, last_change = None, None, now
+                continue
+
+            if saver is not None:
+                if saver.poll() is not None:  # overlay died: start over
+                    saver, prev, last_change = None, None, now
+                elif active:
+                    stop_saver(saver)
+                    saver, prev, last_change = None, None, now
+                continue
+
+            if active:
+                prev, last_change = None, now
+                continue
+            if now - last_grab >= GRAB_S:
+                last_grab = now
+                cur = grab()
+                if cur is None or prev is None or changed(prev, cur):
+                    last_change = now
+                prev = cur
+            if now - last_change >= STATIC_S:
+                saver = start_saver()
+    finally:
+        stop_saver(saver)
+
+
+if __name__ == "__main__":
+    daemon()
