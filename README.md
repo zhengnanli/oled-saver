@@ -24,8 +24,10 @@ stays lit. After 10 minutes the overlay turns black (OLED pixels off).
   overlay. The overlay closes when you move the cursor onto the output, or
   type while it has focus.
 - `oled-saver` (Rust, wgpu) is a layer-shell overlay on that output. The CPU
-  traces 25 rays at 0.5 s intervals; the pulses are computed in the fragment
-  shader. It renders at the panel's native resolution through
+  traces 25 rays at 0.5 s intervals and resamples each ray on a fixed range
+  grid. The vertex shader interpolates between the two most recent traces,
+  so the rays move smoothly as the source depth changes. The pulses are
+  computed in the fragment shader. It renders at the panel's native resolution through
   `wp_viewporter`, so fractional scales stay sharp. It does not take
   keyboard focus, and it hides the cursor while the cursor is over it.
 

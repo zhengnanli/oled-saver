@@ -10,14 +10,20 @@ struct Params {
     source: vec2<f32>, // source position [px]
     source_glow: f32,  // 0..1, peaks when a pulse leaves the source
     fade: f32,         // 1 while animating, 0 when the saver turns black
+    blend: f32,        // 0..1 between ray set a and ray set b
 };
 @group(0) @binding(0) var<uniform> p: Params;
 
+// Each vertex holds the same ray point in two traces, a and b, taken
+// RETRACE_S apart; blend moves it smoothly from a to b.
 struct VsIn {
-    @location(0) pos: vec2<f32>,
-    @location(1) uv: vec2<f32>,  // ribbon: (side -1..1, 0); dot: quad coords
-    @location(2) tau: f32,       // travel time [s]
-    @location(3) kind: f32,      // 0 boundary-hitting ray, 1 trapped ray, 2 source
+    @location(0) pos_a: vec2<f32>,
+    @location(1) pos_b: vec2<f32>,
+    @location(2) uv: vec2<f32>,  // ribbon: (side -1..1, 0); dot: quad coords
+    @location(3) tau_a: f32,     // travel time [s]
+    @location(4) tau_b: f32,
+    @location(5) kind_a: f32,    // 0 boundary-hitting ray, 1 trapped ray, 2 source
+    @location(6) kind_b: f32,
 };
 
 struct VsOut {
@@ -30,15 +36,16 @@ struct VsOut {
 @vertex
 fn vs(v: VsIn) -> VsOut {
     var o: VsOut;
-    var pos = v.pos;
-    if (v.kind > 1.5) {
+    var pos = mix(v.pos_a, v.pos_b, p.blend);
+    let kind = mix(v.kind_a, v.kind_b, p.blend);
+    if (kind > 1.5) {
         pos = p.source + v.uv * (8.0 + 10.0 * p.source_glow);
     }
     let ndc = pos / p.size * 2.0 - 1.0;
     o.clip = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
     o.uv = v.uv;
-    o.tau = v.tau;
-    o.kind = v.kind;
+    o.tau = mix(v.tau_a, v.tau_b, p.blend);
+    o.kind = kind;
     return o;
 }
 
@@ -50,12 +57,12 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(1.0, 0.75, 0.3) * a * p.fade, 1.0);
     }
     let d = abs(i.uv.x) * p.half_width;  // distance from the ray [px]
-    let trapped = i.kind > 0.5;
+    let trapped = clamp(i.kind, 0.0, 1.0);  // fractional while a ray changes class
 
     // the ray itself: a thin antialiased line
     let core = clamp(1.6 - d, 0.0, 1.0);
-    var col = select(vec3<f32>(0.45, 0.15, 0.65) * 0.12,
-                     vec3<f32>(0.10, 0.35, 0.85) * 0.22, trapped) * core;
+    var col = mix(vec3<f32>(0.45, 0.15, 0.65) * 0.12,
+                  vec3<f32>(0.10, 0.35, 0.85) * 0.22, trapped) * core;
 
     // pulses: the newest front is at tau = now, older ones every gap
     var pulse = 0.0;
@@ -66,6 +73,6 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
         }
     }
     let glow = exp(-d * d / 6.0) * pulse * pulse * 1.3;
-    col += vec3<f32>(0.35, 0.95, 1.0) * glow * select(0.5, 1.0, trapped);
+    col += vec3<f32>(0.35, 0.95, 1.0) * glow * mix(0.5, 1.0, trapped);
     return vec4<f32>(col * p.fade, 1.0);
 }

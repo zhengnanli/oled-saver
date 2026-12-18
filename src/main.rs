@@ -53,7 +53,8 @@ const NRAYS: usize = 25;
 const SPEEDUP: f32 = 3.5; // acoustic seconds per screen second
 const GAP: f32 = 22.0; // acoustic seconds between pulses
 const TAIL: f32 = 1.2; // pulse tail [acoustic s]
-const RETRACE_S: f32 = 0.5; // ray update period [s]
+const RETRACE_S: f32 = 0.5; // ray trace period [s]; the GPU interpolates between traces
+const NPTS: usize = 500; // points per ray, on a fixed range grid
 const MARGIN: f32 = 0.04; // top and bottom margin, fraction of height
 
 fn c_munk(z: f32) -> f32 {
@@ -93,10 +94,13 @@ fn trace(zs: f32, theta: f32) -> (Vec<[f32; 3]>, bool) {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
-    pos: [f32; 2],
+    pos_a: [f32; 2], // ray set traced at the start of the interval
+    pos_b: [f32; 2], // ray set traced at its end
     uv: [f32; 2],
-    tau: f32,
-    kind: f32,
+    tau_a: f32,
+    tau_b: f32,
+    kind_a: f32,
+    kind_b: f32,
 }
 
 #[repr(C)]
@@ -110,7 +114,8 @@ struct Params {
     source: [f32; 2],
     source_glow: f32,
     fade: f32,
-    _pad: [f32; 2],
+    blend: f32, // 0..1 position in the interval between the two ray sets
+    _pad: f32,
 }
 
 /// Source depth [m] and launch half-angle [rad] at screen time t [s].
@@ -121,45 +126,74 @@ fn geometry(t: f32) -> (f32, f32) {
     (zs, half)
 }
 
-/// Ribbon triangles for the rays, in framebuffer pixels.
-fn build_rays(t: f32, w: f32, h: f32, hw: f32) -> Vec<Vertex> {
+/// One ray resampled on the fixed range grid: screen points, travel times,
+/// and whether the ray hit the surface or the bottom.
+struct Ray {
+    xy: Vec<[f32; 2]>,
+    tau: Vec<f32>,
+    hit: bool,
+}
+
+/// The rays at screen time t, in framebuffer pixels. All rays have NPTS
+/// points at the same ranges, so two sets can be interpolated point by point.
+fn ray_set(t: f32, w: f32, h: f32) -> Vec<Ray> {
     let (zs, half) = geometry(t);
     let m = MARGIN * h;
     let (sx, sy) = (w / RANGE, (h - 2.0 * m) / DEPTH);
-    let mut v = Vec::new();
-    for k in 0..NRAYS {
-        let theta = -half + 2.0 * half * k as f32 / (NRAYS - 1) as f32;
-        let (pts, hit) = trace(zs, theta);
-        let kind = if hit { 0.0 } else { 1.0 };
-        let xy: Vec<[f32; 2]> = pts.iter().map(|p| [p[0] * sx, m + p[1] * sy]).collect();
-        // normal at each point from its neighbours
-        let normal = |i: usize| {
-            let a = xy[i.saturating_sub(1)];
-            let b = xy[(i + 1).min(xy.len() - 1)];
-            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-            let l = (dx * dx + dy * dy).sqrt().max(1e-6);
-            [-dy / l * hw, dx / l * hw]
-        };
-        for i in 0..xy.len() - 1 {
-            let (n0, n1) = (normal(i), normal(i + 1));
-            let (p0, p1) = (xy[i], xy[i + 1]);
-            let (t0, t1) = (pts[i][2], pts[i + 1][2]);
-            let vert = |p: [f32; 2], n: [f32; 2], s: f32, tau: f32| Vertex {
-                pos: [p[0] + s * n[0], p[1] + s * n[1]],
+    (0..NRAYS)
+        .map(|k| {
+            let theta = -half + 2.0 * half * k as f32 / (NRAYS - 1) as f32;
+            let (pts, hit) = trace(zs, theta);
+            let (mut xy, mut tau) = (Vec::with_capacity(NPTS), Vec::with_capacity(NPTS));
+            let mut j = 0;
+            for i in 0..NPTS {
+                // range increases along a ray, so a forward search suffices
+                let r = RANGE * i as f32 / (NPTS - 1) as f32;
+                while j + 2 < pts.len() && pts[j + 1][0] < r {
+                    j += 1;
+                }
+                let (p, q) = (pts[j], pts[(j + 1).min(pts.len() - 1)]);
+                let f = if q[0] > p[0] { ((r - p[0]) / (q[0] - p[0])).clamp(0.0, 1.0) } else { 0.0 };
+                xy.push([r * sx, m + (p[1] + f * (q[1] - p[1])) * sy]);
+                tau.push(p[2] + f * (q[2] - p[2]));
+            }
+            Ray { xy, tau, hit }
+        })
+        .collect()
+}
+
+/// Ribbon triangles between ray sets a and b, plus the source quad.
+fn build_rays(a: &[Ray], b: &[Ray], hw: f32) -> Vec<Vertex> {
+    let normal = |xy: &[[f32; 2]], i: usize| {
+        let p = xy[i.saturating_sub(1)];
+        let q = xy[(i + 1).min(xy.len() - 1)];
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let l = (dx * dx + dy * dy).sqrt().max(1e-6);
+        [-dy / l * hw, dx / l * hw]
+    };
+    let mut v = Vec::with_capacity(NRAYS * NPTS * 6 + 6);
+    for (ra, rb) in a.iter().zip(b) {
+        let (ka, kb) = (if ra.hit { 0.0 } else { 1.0 }, if rb.hit { 0.0 } else { 1.0 });
+        let vert = |i: usize, s: f32| {
+            let (na, nb) = (normal(&ra.xy, i), normal(&rb.xy, i));
+            Vertex {
+                pos_a: [ra.xy[i][0] + s * na[0], ra.xy[i][1] + s * na[1]],
+                pos_b: [rb.xy[i][0] + s * nb[0], rb.xy[i][1] + s * nb[1]],
                 uv: [s, 0.0],
-                tau,
-                kind,
-            };
-            let a = vert(p0, n0, -1.0, t0);
-            let b = vert(p0, n0, 1.0, t0);
-            let c = vert(p1, n1, -1.0, t1);
-            let d = vert(p1, n1, 1.0, t1);
-            v.extend_from_slice(&[a, b, c, b, d, c]);
+                tau_a: ra.tau[i],
+                tau_b: rb.tau[i],
+                kind_a: ka,
+                kind_b: kb,
+            }
+        };
+        for i in 0..NPTS - 1 {
+            let (p, q, r, u) = (vert(i, -1.0), vert(i, 1.0), vert(i + 1, -1.0), vert(i + 1, 1.0));
+            v.extend_from_slice(&[p, q, r, q, u, r]);
         }
     }
     // source dot: a quad placed by the vertex shader
     for uv in [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
-        v.push(Vertex { pos: [0.0, 0.0], uv, tau: 0.0, kind: 2.0 });
+        v.push(Vertex { pos_a: [0.0; 2], pos_b: [0.0; 2], uv, tau_a: 0.0, tau_b: 0.0, kind_a: 2.0, kind_b: 2.0 });
     }
     v
 }
@@ -221,8 +255,10 @@ impl App {
         let (w, h) = (self.phys.0 as f32, self.phys.1 as f32);
         let hw = 6.0 * h / 1800.0; // ribbon half width [px]
         let gpu = self.gpu.as_mut().unwrap();
-        if !black && (gpu.vbuf.is_none() || t - self.traced_at >= RETRACE_S) {
-            let verts = build_rays(t, w, h, hw);
+        let t_k = (t / RETRACE_S).floor() * RETRACE_S; // start of the interval
+        if !black && (gpu.vbuf.is_none() || t_k != self.traced_at) {
+            let (a, b) = (ray_set(t_k, w, h), ray_set(t_k + RETRACE_S, w, h));
+            let verts = build_rays(&a, &b, hw);
             let size = (verts.len() * std::mem::size_of::<Vertex>()) as u64;
             if gpu.vbuf.as_ref().map_or(true, |(b, _)| b.size() < size) {
                 let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -236,7 +272,7 @@ impl App {
             let (buf, n) = gpu.vbuf.as_mut().unwrap();
             gpu.queue.write_buffer(buf, 0, bytemuck::cast_slice(&verts));
             *n = verts.len() as u32;
-            self.traced_at = t;
+            self.traced_at = t_k;
         }
         let (zs, _) = geometry(t);
         let now = t * SPEEDUP;
@@ -249,7 +285,8 @@ impl App {
             source: [6.0 * h / 1125.0, MARGIN * h + zs * (h - 2.0 * MARGIN * h) / DEPTH],
             source_glow: 1.0 - (now % GAP) / GAP,
             fade: if black { 0.0 } else { 1.0 },
-            _pad: [0.0; 2],
+            blend: (t - self.traced_at) / RETRACE_S,
+            _pad: 0.0,
         };
         gpu.queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
 
@@ -370,7 +407,7 @@ fn init_gpu(conn: &Connection, surface: &wl_surface::WlSurface) -> Gpu {
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Float32],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32, 4 => Float32, 5 => Float32, 6 => Float32],
             })],
         },
         fragment: Some(wgpu::FragmentState {
