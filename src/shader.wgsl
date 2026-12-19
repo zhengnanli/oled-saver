@@ -11,6 +11,9 @@ struct Params {
     source_glow: f32,  // 0..1, peaks when a pulse leaves the source
     fade: f32,         // 1 while animating, 0 when the saver turns black
     blend: f32,        // 0..1 between ray set a and ray set b
+    top: f32,          // water surface on screen [px]
+    depth_px: f32,     // water column height on screen [px]
+    images: f32,       // mirror images on each side of the water
 };
 @group(0) @binding(0) var<uniform> p: Params;
 
@@ -31,14 +34,26 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) tau: f32,
     @location(2) kind: f32,
+    @location(3) y: f32,  // screen y after folding [px]
 };
 
 @vertex
-fn vs(v: VsIn) -> VsOut {
+fn vs(v: VsIn, @builtin(instance_index) inst: u32) -> VsOut {
     var o: VsOut;
     var pos = mix(v.pos_a, v.pos_b, p.blend);
     let kind = mix(v.kind_a, v.kind_b, p.blend);
+    // Instance inst draws the mirror image z = sign * zu + 2 k DEPTH of the
+    // unfolded ray; the fragment shader keeps the part inside the water.
+    let sgn = select(-1.0, 1.0, inst % 2u == 0u);
+    let k = f32(inst / 2u) - p.images;
+    pos.y = p.top + sgn * (pos.y - p.top) + 2.0 * k * p.depth_px;
+    o.y = pos.y;
     if (kind > 1.5) {
+        if (sgn < 0.0 || k != 0.0) {  // the source is drawn once
+            o.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+            return o;
+        }
+        o.y = p.source.y;
         pos = p.source + v.uv * (8.0 + 10.0 * p.source_glow);
     }
     let ndc = pos / p.size * 2.0 - 1.0;
@@ -55,6 +70,9 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
         let r = length(i.uv);
         let a = smoothstep(1.0, 0.3, r) * (0.35 + 0.65 * p.source_glow);
         return vec4<f32>(vec3<f32>(1.0, 0.75, 0.3) * a * p.fade, 1.0);
+    }
+    if (i.y < p.top || i.y > p.top + p.depth_px) {
+        discard;  // outside the water
     }
     let d = abs(i.uv.x) * p.half_width;  // distance from the ray [px]
     let trapped = clamp(i.kind, 0.0, 1.0);  // fractional while a ray changes class

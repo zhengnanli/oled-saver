@@ -75,24 +75,44 @@ fn dc_dz(z: f32) -> f32 {
 
 /// Trace one ray. Returns (range, depth, travel time) points and whether the
 /// ray hit the surface or the bottom.
+/// Trace one ray in unfolded depth. Returns (range, unfolded depth, travel
+/// time) points and whether the ray hit the surface or the bottom. The
+/// surface and the bottom act as mirrors, so a reflected ray is a smooth
+/// continuation in unfolded depth; resampling it and interpolating between
+/// traces keeps the reflection points exact, and the vertex shader folds it
+/// back. Midpoint steps end exactly on the surface or the bottom, where the
+/// sign of the sound-speed gradient flips; a step across it made the ray's
+/// shape jump as the source moved.
 fn trace(zs: f32, theta: f32) -> (Vec<[f32; 3]>, bool) {
     let c0 = c_munk(zs);
     let xi = theta.cos() / c0; // ray parameter, constant in a layered ocean
-    let mut zeta = theta.sin() / c0;
-    let (mut r, mut z, mut tau, mut hit) = (0.0f32, zs, 0.0f32, false);
-    let mut pts = vec![[r, z, tau]];
+    let mut zeta = theta.sin() / c0; // in unfolded depth
+    let (mut r, mut zu, mut tau, mut hit) = (0.0f32, zs, 0.0f32, false);
+    let mut pts = vec![[r, zu, tau]];
     while r < RANGE && pts.len() < 1500 {
-        let c = c_munk(z);
-        r += DS * c * xi;
-        z += DS * c * zeta;
-        zeta -= DS * dc_dz(z) / (c * c);
-        tau += DS / c;
-        if z < 0.0 {
-            (z, zeta, hit) = (-z, -zeta, true);
-        } else if z > DEPTH {
-            (z, zeta, hit) = (2.0 * DEPTH - z, -zeta, true);
+        // mirror cell the ray moves in: depth = sgn * (zu - base)
+        let cell = if zeta > 0.0 { (zu / DEPTH).floor() } else { (zu / DEPTH).ceil() - 1.0 };
+        let even = cell.rem_euclid(2.0) == 0.0;
+        let (base, sgn) = if even { (cell * DEPTH, 1.0) } else { ((cell + 1.0) * DEPTH, -1.0) };
+        let edge = if zeta > 0.0 { (cell + 1.0) * DEPTH } else { cell * DEPTH };
+        let deriv = |zu: f32, zeta: f32| {
+            let z = (sgn * (zu - base)).clamp(0.0, DEPTH);
+            let c = c_munk(z);
+            [c * xi, c * zeta, -sgn * dc_dz(z) / (c * c), 1.0 / c]
+        };
+        let a = deriv(zu, zeta);
+        let (mut ds, mut stop) = (DS, false);
+        if a[1] != 0.0 && (edge - zu) / a[1] < ds {
+            ds = ((edge - zu) / a[1]).max(1e-3);
+            stop = true;
         }
-        pts.push([r, z, r / C_REF + TIME_STRETCH * (tau - r / C_REF)]);
+        let b = deriv(zu + 0.5 * ds * a[1], zeta + 0.5 * ds * a[2]);
+        r += ds * b[0];
+        zeta += ds * b[2];
+        zu = if stop { edge } else { zu + ds * b[1] };
+        tau += ds * b[3];
+        hit |= !(0.0..=DEPTH).contains(&zu);
+        pts.push([r, zu, r / C_REF + TIME_STRETCH * (tau - r / C_REF)]);
     }
     (pts, hit)
 }
@@ -121,7 +141,10 @@ struct Params {
     source_glow: f32,
     fade: f32,
     blend: f32, // 0..1 position in the interval between the two ray sets
-    _pad: f32,
+    top: f32,      // water surface on screen [px]
+    depth_px: f32, // water column height on screen [px]
+    images: f32,   // mirror images on each side of the water
+    _pad: [f32; 2],
 }
 
 /// Source depth [m] and launch half-angle [rad] at screen time t [s].
@@ -230,6 +253,7 @@ struct App {
     exit: bool,
     start: Instant,
     traced_at: f32,
+    images: u32, // mirror images of the unfolded rays on each side of the water
     black_drawn: bool,
 }
 
@@ -265,6 +289,9 @@ impl App {
         if !black && (gpu.vbuf.is_none() || t_k != self.traced_at) {
             let (a, b) = (ray_set(t_k, w, h), ray_set(t_k + RETRACE_S, w, h));
             let verts = build_rays(&a, &b, hw);
+            let (top, depth_px) = (MARGIN * h, h - 2.0 * MARGIN * h);
+            let zmax = a.iter().chain(&b).flat_map(|r| r.xy.iter()).fold(depth_px, |m, p| m.max((p[1] - top).abs()));
+            self.images = (zmax / (2.0 * depth_px)).ceil() as u32 + 1;
             let size = (verts.len() * std::mem::size_of::<Vertex>()) as u64;
             if gpu.vbuf.as_ref().map_or(true, |(b, _)| b.size() < size) {
                 let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -292,7 +319,10 @@ impl App {
             source_glow: 1.0 - (now % GAP) / GAP,
             fade: if black { 0.0 } else { 1.0 },
             blend: (t - self.traced_at) / RETRACE_S,
-            _pad: 0.0,
+            top: MARGIN * h,
+            depth_px: h - 2.0 * MARGIN * h,
+            images: self.images as f32,
+            _pad: [0.0; 2],
         };
         gpu.queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
 
@@ -326,7 +356,7 @@ impl App {
                 pass.set_pipeline(&gpu.pipeline);
                 pass.set_bind_group(0, &gpu.bind, &[]);
                 pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..*n, 0..1);
+                pass.draw(0..*n, 0..2 * (2 * self.images + 1));
             }
         }
         gpu.queue.submit(Some(enc.finish()));
@@ -457,6 +487,7 @@ fn main() {
         exit: false,
         start: Instant::now(),
         traced_at: -1.0,
+        images: 1,
         black_drawn: false,
     };
     queue.roundtrip(&mut app).unwrap(); // output names and modes
