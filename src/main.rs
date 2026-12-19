@@ -53,6 +53,12 @@ const NRAYS: usize = 25;
 const SPEEDUP: f32 = 3.5; // acoustic seconds per screen second
 const GAP: f32 = 22.0; // acoustic seconds between pulses
 const TAIL: f32 = 1.2; // pulse tail [acoustic s]
+// The rays differ in speed by under 2%, which on screen is a single bar. The
+// pulses therefore use each ray's travel time relative to C_REF, stretched
+// by TIME_STRETCH: t = r / C_REF + TIME_STRETCH (tau - r / C_REF). The ray
+// paths and the order of arrival stay as computed.
+const C_REF: f32 = 1500.0; // [m/s], sound speed on the channel axis
+const TIME_STRETCH: f32 = 8.0;
 const RETRACE_S: f32 = 0.5; // ray trace period [s]; the GPU interpolates between traces
 const NPTS: usize = 500; // points per ray, on a fixed range grid
 const MARGIN: f32 = 0.04; // top and bottom margin, fraction of height
@@ -86,7 +92,7 @@ fn trace(zs: f32, theta: f32) -> (Vec<[f32; 3]>, bool) {
         } else if z > DEPTH {
             (z, zeta, hit) = (2.0 * DEPTH - z, -zeta, true);
         }
-        pts.push([r, z, tau]);
+        pts.push([r, z, r / C_REF + TIME_STRETCH * (tau - r / C_REF)]);
     }
     (pts, hit)
 }
