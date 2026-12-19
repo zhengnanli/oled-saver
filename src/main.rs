@@ -147,12 +147,22 @@ struct Params {
     _pad: [f32; 2],
 }
 
-/// Source depth [m] and launch half-angle [rad] at screen time t [s].
-fn geometry(t: f32) -> (f32, f32) {
-    use std::f32::consts::TAU;
-    let zs = 1300.0 + 800.0 * (TAU * t / 97.0).sin();
-    let half = (15.0 + 6.0 * (TAU * t / 61.0).sin()).to_radians();
-    (zs, half)
+/// Source depth [m] at screen time t [s].
+fn source_depth(t: f32) -> f32 {
+    1300.0 + 800.0 * (std::f32::consts::TAU * t / 97.0).sin()
+}
+
+/// Launch angle [rad] of ray k from source depth zs. Each ray keeps a fixed
+/// ray parameter xi = cos(theta0) / c_max, so its cycle distance does not
+/// change while the source moves. A changing launch angle would change the
+/// cycle distance of the rays that hit the surface and bottom, and their far
+/// parts would swing up and down.
+fn launch_angle(k: usize, zs: f32) -> f32 {
+    let half = 15f32.to_radians(); // half-angle at the source depth of the highest sound speed
+    let c_max = c_munk(500.0).max(c_munk(2100.0)); // over the source depths
+    let th0 = -half + 2.0 * half * k as f32 / (NRAYS - 1) as f32;
+    let xi = th0.cos() / c_max;
+    (xi * c_munk(zs)).min(1.0).acos().copysign(if th0 < 0.0 { -1.0 } else { 1.0 })
 }
 
 /// One ray resampled on the fixed range grid: screen points, travel times,
@@ -166,13 +176,12 @@ struct Ray {
 /// The rays at screen time t, in framebuffer pixels. All rays have NPTS
 /// points at the same ranges, so two sets can be interpolated point by point.
 fn ray_set(t: f32, w: f32, h: f32) -> Vec<Ray> {
-    let (zs, half) = geometry(t);
+    let zs = source_depth(t);
     let m = MARGIN * h;
     let (sx, sy) = (w / RANGE, (h - 2.0 * m) / DEPTH);
     (0..NRAYS)
         .map(|k| {
-            let theta = -half + 2.0 * half * k as f32 / (NRAYS - 1) as f32;
-            let (pts, hit) = trace(zs, theta);
+            let (pts, hit) = trace(zs, launch_angle(k, zs));
             let (mut xy, mut tau) = (Vec::with_capacity(NPTS), Vec::with_capacity(NPTS));
             let mut j = 0;
             for i in 0..NPTS {
@@ -307,7 +316,7 @@ impl App {
             *n = verts.len() as u32;
             self.traced_at = t_k;
         }
-        let (zs, _) = geometry(t);
+        let zs = source_depth(t);
         let now = t * SPEEDUP;
         let params = Params {
             size: [w, h],
